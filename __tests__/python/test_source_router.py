@@ -357,9 +357,74 @@ class TestRouterLifecycle:
         assert libgen is not None
         assert router._libgen is not None
 
-    def test_no_annas_adapter_without_key(self, config_without_annas):
-        """Should not create Anna's adapter without API key."""
+    def test_annas_adapter_created_without_key(self, config_without_annas):
+        """Anna's adapter exists without a key: search carries no credentials.
+
+        Gating construction on the key made an explicit source="annas" fall
+        through to LibGen silently.
+        """
         router = SourceRouter(config_without_annas)
 
         annas = router._get_annas()
-        assert annas is None
+        assert annas is not None
+        assert annas.secret_key == ""
+
+
+class TestKeylessAnnas:
+    """Explicit source='annas' must be honoured without ANNAS_SECRET_KEY."""
+
+    @pytest.mark.asyncio
+    async def test_explicit_annas_search_used_without_key(self, config_without_annas):
+        """A keyless explicit 'annas' search hits Anna's, not LibGen."""
+        router = SourceRouter(config_without_annas)
+
+        with (
+            patch.object(router, "_get_annas") as mock_get_annas,
+            patch.object(router, "_get_libgen") as mock_get_libgen,
+        ):
+            annas_adapter = AsyncMock()
+            annas_adapter.search.return_value = [
+                UnifiedBookResult(
+                    md5="abc123",
+                    title="Keyless Result",
+                    source=SourceType.ANNAS_ARCHIVE,
+                )
+            ]
+            mock_get_annas.return_value = annas_adapter
+
+            results = await router.search("hegel", source="annas")
+
+            annas_adapter.search.assert_called_once()
+            mock_get_libgen.assert_not_called()
+            assert len(results) == 1
+            assert results[0].source == SourceType.ANNAS_ARCHIVE
+
+    @pytest.mark.asyncio
+    async def test_auto_stays_libgen_first_without_key(self, config_without_annas):
+        """'auto' must not switch to Anna's just because the adapter now exists.
+
+        Keyless Anna's results carry only md5/title; LibGen returns full
+        metadata, so auto keeps preferring LibGen when no key is configured.
+        """
+        router = SourceRouter(config_without_annas)
+        assert router._determine_source("auto") == "libgen"
+
+    @pytest.mark.asyncio
+    async def test_keyless_annas_download_falls_back_to_libgen(
+        self, config_without_annas
+    ):
+        """Downloads still need the key; the failure falls back, not silently."""
+        router = SourceRouter(config_without_annas)
+
+        with patch.object(router, "_get_libgen") as mock_get_libgen:
+            libgen_adapter = AsyncMock()
+            libgen_adapter.get_download_url.return_value = DownloadResult(
+                url="https://libgen.li/get.php?md5=abc123&key=K",
+                source=SourceType.LIBGEN,
+            )
+            mock_get_libgen.return_value = libgen_adapter
+
+            result = await router.get_download_url("abc123", source="annas")
+
+            assert result.source == SourceType.LIBGEN
+            libgen_adapter.get_download_url.assert_called_once_with("abc123")

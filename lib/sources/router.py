@@ -33,6 +33,11 @@ class SourceRouter:
     - If fallback_enabled=True (default), LibGen is used as fallback
     - 'auto' source selection picks Anna's if key exists, else LibGen
 
+    An explicit source="annas" is honoured with or without a key: Anna's search
+    needs no credentials. 'auto' stays LibGen-first when no key is set, because
+    keyless Anna's results carry only md5/title while LibGen returns full
+    metadata and a resolvable download link.
+
     Usage:
         config = get_source_config()
         router = SourceRouter(config)
@@ -50,13 +55,18 @@ class SourceRouter:
         self._annas: Optional[AnnasArchiveAdapter] = None
         self._libgen: Optional[LibgenAdapter] = None
 
-    def _get_annas(self) -> Optional[AnnasArchiveAdapter]:
-        """Get or create Anna's Archive adapter if API key is configured.
+    def _get_annas(self) -> AnnasArchiveAdapter:
+        """Get or create the Anna's Archive adapter.
+
+        Constructed unconditionally: Anna's search is HTML scraping that carries
+        no credentials, so it works without ANNAS_SECRET_KEY. The key is required
+        only by get_download_url, which enforces it itself. Gating construction on
+        the key made an explicit source="annas" silently return LibGen results.
 
         Returns:
-            AnnasArchiveAdapter if key is set, None otherwise
+            AnnasArchiveAdapter instance (always available)
         """
-        if self._annas is None and self.config.has_annas_key:
+        if self._annas is None:
             self._annas = AnnasArchiveAdapter(self.config)
         return self._annas
 
@@ -102,21 +112,19 @@ class SourceRouter:
         actual_source = self._determine_source(source)
 
         if actual_source == "annas":
-            annas = self._get_annas()
-            if annas:
-                try:
-                    results = await annas.search(query, **kwargs)
-                    if results:
-                        return results
-                    logger.info("Anna's Archive returned no results")
-                except Exception as e:
-                    logger.warning(f"Anna's Archive search failed: {e}")
+            try:
+                results = await self._get_annas().search(query, **kwargs)
+                if results:
+                    return results
+                logger.info("Anna's Archive returned no results")
+            except Exception as e:
+                logger.warning(f"Anna's Archive search failed: {e}")
 
-                # Fallback to LibGen if enabled
-                if self.config.fallback_enabled:
-                    logger.info("Falling back to LibGen")
-                    return await self._get_libgen().search(query, **kwargs)
-                return []
+            # Fallback to LibGen if enabled
+            if self.config.fallback_enabled:
+                logger.info("Falling back to LibGen")
+                return await self._get_libgen().search(query, **kwargs)
+            return []
 
         # Direct LibGen search
         return await self._get_libgen().search(query, **kwargs)
@@ -142,28 +150,28 @@ class SourceRouter:
         actual_source = self._determine_source(source)
 
         if actual_source == "annas":
-            annas = self._get_annas()
-            if annas:
-                try:
-                    result = await annas.get_download_url(md5)
-                    # Check quota - if 0 left, raise for fallback
-                    if result.quota_info and result.quota_info.downloads_left == 0:
-                        raise QuotaExhaustedError("Anna's Archive quota exhausted")
-                    return result
-                except QuotaExhaustedError:
-                    if self.config.fallback_enabled:
-                        logger.warning(
-                            "Anna's Archive quota exhausted, falling back to LibGen"
-                        )
-                        return await self._get_libgen().get_download_url(md5)
-                    raise
-                except Exception as e:
-                    if self.config.fallback_enabled:
-                        logger.warning(
-                            f"Anna's Archive download failed: {e}, falling back to LibGen"
-                        )
-                        return await self._get_libgen().get_download_url(md5)
-                    raise
+            try:
+                result = await self._get_annas().get_download_url(md5)
+                # Check quota - if 0 left, raise for fallback
+                if result.quota_info and result.quota_info.downloads_left == 0:
+                    raise QuotaExhaustedError("Anna's Archive quota exhausted")
+                return result
+            except QuotaExhaustedError:
+                if self.config.fallback_enabled:
+                    logger.warning(
+                        "Anna's Archive quota exhausted, falling back to LibGen"
+                    )
+                    return await self._get_libgen().get_download_url(md5)
+                raise
+            except Exception as e:
+                # Includes the missing-ANNAS_SECRET_KEY ValueError raised by the
+                # adapter: downloads need the key even though search does not.
+                if self.config.fallback_enabled:
+                    logger.warning(
+                        f"Anna's Archive download failed: {e}, falling back to LibGen"
+                    )
+                    return await self._get_libgen().get_download_url(md5)
+                raise
 
         return await self._get_libgen().get_download_url(md5)
 
